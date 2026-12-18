@@ -1,7 +1,6 @@
 # Entity Relationship Diagram
 
-This diagram represents the initial relational structure
-of the Webhook Delivery Platform.
+This diagram represents the initial relational structure of the Webhook Delivery Platform.
 
 ```mermaid
 erDiagram
@@ -26,7 +25,7 @@ erDiagram
     API_KEY {
         bigint key_id PK
         bigint acc_id FK
-        text key_hash
+        text key_hash UK
         timestamptz created_at
         timestamptz revoked_at
     }
@@ -35,6 +34,7 @@ erDiagram
         bigint endpoint_id PK
         bigint acc_id FK
         text url
+        text description
         text signing_secret
         boolean is_active
         integer max_attempts
@@ -63,9 +63,10 @@ erDiagram
         bigint endpoint_id FK
         text status
         integer attempt_count
-        integer max_attempts
+        jsonb retry_policy
         timestamptz next_attempt_at
         timestamptz created_at
+        timestamptz updated_at
     }
 
     DELIVERY_ATTEMPT {
@@ -78,6 +79,7 @@ erDiagram
         text error_message
         integer duration_ms
         timestamptz attempted_at
+        timestamptz completed_at
     }
 
     OUTBOX {
@@ -91,12 +93,12 @@ erDiagram
 
 ## Important Relationship Notes
 
-- Account owns API keys, endpoints and events.
-- Endpoint subscriptions determine event routing.
-- One event can generate multiple deliveries.
-- Each delivery belongs to one event and one endpoint.
-- A delivery can have multiple attempts.
-- Outbox records schedule asynchronous work.
-
-The Delivery table enforces account-level ownership
-through composite foreign keys.
+- An Account owns its API keys, endpoints, and events.
+- An Endpoint's subscriptions determine which event types it receives.
+- A Subscription belongs to the account that owns its Endpoint.
+- One Event can generate multiple Deliveries.
+- Each Delivery belongs to one Event and one Endpoint.
+- The Delivery table uses composite foreign keys to ensure that its Event and Endpoint belong to the same Account.
+- A Delivery can have multiple DeliveryAttempts.
+- A Delivery can have multiple Outbox records over its lifecycle, particularly when retries require new scheduled messages.
+- The retry policy is snapshotted into a Delivery when that Delivery is created.
