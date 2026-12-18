@@ -16,20 +16,20 @@ to guarantee relational consistency.
 
 ## Decision
 
-Every account-owned resource references its owning account.
+Every tenant-owned resource references its owning tenant (`tenants.tenant_id`).
 
-The Delivery table stores acc_id alongside event_id
-and endpoint_id.
+The `deliveries` table stores `tenant_id` alongside `event_id`
+and `endpoint_id`.
 
 Composite foreign keys enforce that both the event
-and endpoint belong to the same account.
+and endpoint belong to the same tenant.
 
 The constraints are:
 
-- UNIQUE (acc_id, event_id) on Event.
-- UNIQUE (acc_id, endpoint_id) on Endpoint.
-- FOREIGN KEY (acc_id, event_id) on Delivery.
-- FOREIGN KEY (acc_id, endpoint_id) on Delivery.
+- `UNIQUE (tenant_id, event_id)` on `events`.
+- `UNIQUE (tenant_id, endpoint_id)` on `endpoints`.
+- `FOREIGN KEY (tenant_id, event_id)` on `deliveries`.
+- `FOREIGN KEY (tenant_id, endpoint_id)` on `deliveries`.
 
 Application-level authorization will additionally
 validate ownership for every incoming request.

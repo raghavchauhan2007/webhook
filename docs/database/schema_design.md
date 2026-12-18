@@ -6,39 +6,39 @@ The Webhook Delivery Platform uses PostgreSQL as its primary database and source
 
 The database is responsible for:
 
-- Managing accounts and API credentials.
+- Managing tenants and API credentials.
 - Managing webhook endpoints and event subscriptions.
 - Persisting incoming events.
 - Creating and tracking logical deliveries.
 - Recording individual HTTP delivery attempts.
 - Persisting messages that must be published to the message broker through a transactional outbox.
 
-The initial schema is designed around account-level tenant isolation. A delivery must never associate an event from one account with an endpoint belonging to another account.
+The initial schema is designed around tenant-level isolation (`tenant_id`). A delivery must never associate an event from one tenant with an endpoint belonging to another tenant.
 
 ## 2. Entities
 
-### 2.1 Account
+### 2.1 Tenant (`tenants`)
 
 Represents a customer or application using the platform.
 
 **Attributes:**
 
-- `acc_id`: Primary key.
-- `name`: Account name.
-- `created_at`: Account creation timestamp.
+- `tenant_id`: Primary key (`UUID`, generated via `uuidv7()`).
+- `name`: Tenant name (`VARCHAR(255)`).
+- `created_at`: Tenant creation timestamp (`TIMESTAMPTZ`).
 
-An account owns its API keys, endpoints, and events.
+A tenant owns its API keys, endpoints, and events.
 
-### 2.2 APIKey
+### 2.2 APIKey (`api_keys`)
 
-Stores authentication credentials associated with an account.
+Stores authentication credentials associated with a tenant.
 
 **Attributes:**
 
-- `key_id`: Primary key.
-- `acc_id`: Foreign key referencing Account.
-- `key_hash`: Hash of the API key.
-- `created_at`: Creation timestamp.
+- `key_id`: Primary key (`UUID`, generated via `uuidv7()`).
+- `tenant_id`: Foreign key referencing `tenants`.
+- `key_hash`: Hash of the API key (`VARCHAR(64)`).
+- `created_at`: Creation timestamp (`TIMESTAMPTZ`).
 - `revoked_at`: Nullable timestamp indicating when the key was revoked.
 
 **Rules:**
@@ -48,21 +48,31 @@ Stores authentication credentials associated with an account.
 - Each API key can be revoked independently.
 - `key_hash` must be unique.
 
-### 2.3 Endpoint
+### 2.3 Endpoint (`endpoints`)
 
 Represents a destination URL that receives webhook events.
 
 **Attributes:**
 
-- `endpoint_id`: Primary key.
-- `acc_id`: Foreign key referencing Account.
-- `url`: Destination URL.
-- `description`: Optional endpoint description.
-- `signing_secret`: Encrypted signing secret.
-- `is_active`: Whether the endpoint is active.
-- `max_attempts`: Maximum number of delivery attempts.
-- `retry_policy`: Retry configuration.
-- `created_at`: Creation timestamp.
+- `endpoint_id`: Primary key (`UUID`, generated via `uuidv7()`).
+- `tenant_id`: Foreign key referencing `tenants`.
+- `url`: Destination URL (`TEXT`).
+- `description`: Optional endpoint description (`TEXT`).
+- `signing_secret`: Encrypted signing secret (`BYTEA`).
+- `is_active`: Whether the endpoint is active (`BOOLEAN`, defaults to `TRUE`).
+- `retry_policy`: Retry configuration (`JSONB`).
+- `created_at`: Creation timestamp (`TIMESTAMPTZ`).
+
+Default `retry_policy`:
+
+```json
+{
+  "max_attempts": 5,
+  "initial_delay_seconds": 10,
+  "max_delay_seconds": 3600,
+  "backoff_multiplier": 2
+}
+```
 
 Each endpoint has an independent signing secret.
 
@@ -70,15 +80,15 @@ The signing secret must be encrypted because the platform needs to retrieve it w
 
 Disabling an endpoint prevents new deliveries from being created for it. Existing delivery records are retained.
 
-### 2.4 Subscription
+### 2.4 Subscription (`subscriptions`)
 
 Defines which event types an endpoint wants to receive.
 
 **Attributes:**
 
-- `endpoint_id`: Foreign key referencing Endpoint.
-- `event_type`: Event type subscribed to.
-- `created_at`: Subscription creation timestamp.
+- `endpoint_id`: Foreign key referencing `endpoints`.
+- `event_type`: Event type subscribed to (`VARCHAR(255)`).
+- `created_at`: Subscription creation timestamp (`TIMESTAMPTZ`).
 
 **Primary key:**
 
@@ -86,27 +96,27 @@ Defines which event types an endpoint wants to receive.
 
 This composite primary key prevents an endpoint from subscribing to the same event type more than once.
 
-A subscription belongs to the account that owns its endpoint. An additional `acc_id` column is unnecessary because ownership is inherited through the endpoint relationship.
+A subscription belongs to the tenant that owns its endpoint. An additional `tenant_id` column is unnecessary because ownership is inherited through the endpoint relationship.
 
 Removing a subscription prevents future matching deliveries from being created. It does not delete existing deliveries.
 
-### 2.5 Event
+### 2.5 Event (`events`)
 
-Represents an event submitted by an account.
+Represents an event submitted by a tenant.
 
 **Attributes:**
 
-- `event_id`: Primary key.
-- `acc_id`: Foreign key referencing Account.
-- `event_type`: Type of event.
-- `payload`: Event data stored as JSONB.
-- `created_at`: Event creation timestamp.
+- `event_id`: Primary key (`UUID`, generated via `uuidv7()`).
+- `tenant_id`: Foreign key referencing `tenants`.
+- `event_type`: Type of event (`VARCHAR(255)`).
+- `payload`: Event data stored as `JSONB`.
+- `created_at`: Event creation timestamp (`TIMESTAMPTZ`).
 
 Events are immutable after acceptance.
 
 The event payload is stored once and shared by all associated deliveries through the event reference. This avoids duplicating the same payload for every endpoint.
 
-### 2.6 Delivery
+### 2.6 Delivery (`deliveries`)
 
 Represents one logical delivery of an event to one endpoint.
 
@@ -114,36 +124,28 @@ For example, if an event matches three endpoints, the platform creates three ind
 
 **Attributes:**
 
-- `delivery_id`: Primary key.
-- `acc_id`: Account reference.
-- `event_id`: Event reference.
-- `endpoint_id`: Endpoint reference.
-- `status`: Current delivery state.
-- `attempt_count`: Number of attempts made so far.
-- `retry_policy`: Snapshot of the retry configuration used by this delivery.
-- `next_attempt_at`: Timestamp when the next attempt becomes eligible.
-- `created_at`: Creation timestamp.
-- `updated_at`: Last update timestamp.
+- `delivery_id`: Primary key (`UUID`, generated via `uuidv7()`).
+- `tenant_id`: Tenant reference (`UUID`).
+- `event_id`: Event reference (`UUID`).
+- `endpoint_id`: Endpoint reference (`UUID`).
+- `status`: Current delivery state (`VARCHAR(30)`, defaults to `'pending'`).
+- `attempt_count`: Number of attempts made so far (`INTEGER`, defaults to `0`).
+- `retry_policy`: Snapshot of the retry configuration used by this delivery (`JSONB`).
+- `next_attempt_at`: Timestamp when the next attempt becomes eligible (`TIMESTAMPTZ`).
+- `created_at`: Creation timestamp (`TIMESTAMPTZ`).
+- `updated_at`: Last update timestamp (`TIMESTAMPTZ`).
 
 **Constraints and rules:**
 
 - A unique constraint on `(event_id, endpoint_id)` prevents duplicate logical deliveries for the same event and endpoint.
-- Composite foreign keys ensure that the referenced event and endpoint belong to the same account.
+- Composite foreign keys ensure that the referenced event and endpoint belong to the same tenant.
 - The retry policy is copied from the endpoint when the delivery is created.
 - Later changes to an endpoint's retry configuration do not modify existing deliveries.
 - `attempt_count` is maintained as a denormalized counter for efficient reads. It must be updated atomically with the corresponding attempt record.
 
-The retry policy snapshot should contain all settings required to calculate future retries, including:
+The retry policy snapshot contains the settings required to calculate future retries (`max_attempts`, `initial_delay_seconds`, `max_delay_seconds`, `backoff_multiplier`, plus optional jitter settings if added).
 
-- Maximum attempts.
-- Backoff strategy.
-- Initial delay.
-- Maximum delay.
-- Jitter configuration, if enabled.
-
-The exact JSONB representation will be finalized during implementation.
-
-### 2.7 DeliveryAttempt
+### 2.7 DeliveryAttempt (`delivery_attempts`)
 
 Represents one actual HTTP execution for a delivery.
 
@@ -151,48 +153,59 @@ A delivery can have multiple attempts. Every retry creates a new attempt record 
 
 **Attributes:**
 
-- `attempt_id`: Primary key.
-- `delivery_id`: Foreign key referencing Delivery.
-- `attempt_number`: Sequential attempt number for this delivery.
-- `status`: Execution state.
-- `response_status`: HTTP response status code, if received.
-- `response_body`: Bounded response body for debugging.
-- `error_message`: Failure information, if any.
-- `duration_ms`: Duration of the HTTP execution.
-- `attempted_at`: Execution start timestamp.
-- `completed_at`: Nullable execution completion timestamp.
+- `attempt_id`: Primary key (`UUID`, generated via `uuidv7()`).
+- `delivery_id`: Foreign key referencing `deliveries`.
+- `attempt_number`: Sequential attempt number for this delivery (`INTEGER`, `> 0`).
+- `status`: Execution state (`VARCHAR(20)`, defaults to `'started'`).
+- `response_status`: HTTP response status code, if received (`SMALLINT`, `100`–`599`).
+- `response_body`: Bounded response body for debugging (`TEXT`).
+- `error_message`: Failure information, if any (`TEXT`).
+- `duration_ms`: Duration of the HTTP execution (`BIGINT`, `>= 0`).
+- `attempted_at`: Execution start timestamp (`TIMESTAMPTZ`).
+- `completed_at`: Nullable execution completion timestamp (`TIMESTAMPTZ`).
 
 **Constraints and rules:**
 
 - `(delivery_id, attempt_number)` must be unique.
-- `duration_ms` cannot be negative.
+- `attempt_number` must be positive (`> 0`).
+- `response_status`, when present, must be between `100` and `599`.
+- `duration_ms`, when present, cannot be negative.
 - Response bodies must be size-limited and truncated when necessary.
 - Sensitive response data should not be retained unnecessarily.
 - Attempt history is retained for debugging and auditing.
 
-### 2.8 Outbox
+### 2.8 Outbox (`outbox`)
 
 Stores messages that must eventually be published to the message broker.
 
 The outbox solves the database-and-message-broker dual-write problem. The event, its deliveries, and their initial outbox records are committed in one database transaction.
 
-**Attributes (initial proposal):**
+**Attributes:**
 
-- `outbox_id`: Primary key.
-- `delivery_id`: Foreign key referencing Delivery.
-- `status`: Publication state.
-- `created_at`: Creation timestamp.
-- `published_at`: Nullable timestamp indicating successful publication.
+- `outbox_id`: Primary key (`UUID`, generated via `uuidv7()`).
+- `delivery_id`: Foreign key referencing `deliveries`.
+- `status`: Publication state (`VARCHAR(20)`: `'pending'`, `'processing'`, or `'published'`; defaults to `'pending'`).
+- `available_at`: Timestamp when the record becomes eligible for publishing or retry (`TIMESTAMPTZ`).
+- `publish_attempts`: Number of publish attempts made (`INTEGER`, `>= 0`, defaults to `0`).
+- `locked_by`: Identifier of the publisher currently holding the lease (`TEXT`, nullable).
+- `locked_until`: Lease expiration timestamp (`TIMESTAMPTZ`, nullable).
+- `last_error`: Most recent publication failure message, if any (`TEXT`, nullable).
+- `created_at`: Creation timestamp (`TIMESTAMPTZ`).
+- `published_at`: Nullable timestamp indicating successful publication (`TIMESTAMPTZ`).
 
-Additional fields for scheduling, claiming, leases, and recovery will be finalized during implementation.
+**Constraints and rules:**
 
-Multiple outbox records may reference the same delivery because retries can require new scheduled messages. Therefore, `delivery_id` must not be unique in this table.
+- `status` must be one of `'pending'`, `'processing'`, or `'published'`.
+- `publish_attempts` cannot be negative (`>= 0`).
+- Lease invariant (`chk_outbox_lease`): `locked_by` and `locked_until` must both be non-null when `status = 'processing'`, and both must be null for any other status.
+- Publication timestamp invariant (`chk_outbox_published_at`): `published_at` must be non-null when `status = 'published'`, and null for any other status.
+- Multiple outbox records may reference the same delivery because retries can require new scheduled messages. Therefore, `delivery_id` must not be unique in this table.
 
 ## 3. Relationships
 
-- One Account can own multiple API keys.
-- One Account can own multiple endpoints.
-- One Account can create multiple events.
+- One Tenant can own multiple API keys.
+- One Tenant can own multiple endpoints.
+- One Tenant can create multiple events.
 - One Endpoint can have multiple subscriptions.
 - One Event can generate multiple deliveries.
 - One Endpoint can receive multiple deliveries.
@@ -201,38 +214,36 @@ Multiple outbox records may reference the same delivery because retries can requ
 
 ## 4. Database Constraints
 
-The following constraints are part of the initial schema design.
+The following constraints are implemented in the schema migrations (`001`–`008`).
 
 | Table | Constraint | Purpose |
 |---|---|---|
-| APIKey | `UNIQUE (key_hash)` | Prevent duplicate API key hashes |
-| Endpoint | `UNIQUE (acc_id, endpoint_id)` | Support account-scoped composite foreign keys |
-| Subscription | `PRIMARY KEY (endpoint_id, event_type)` | Prevent duplicate subscriptions |
-| Event | `UNIQUE (acc_id, event_id)` | Support account-scoped composite foreign keys |
-| Delivery | `UNIQUE (event_id, endpoint_id)` | Prevent duplicate logical deliveries |
-| DeliveryAttempt | `UNIQUE (delivery_id, attempt_number)` | Prevent duplicate attempt numbers |
+| `api_keys` | `UNIQUE (key_hash)` | Prevent duplicate API key hashes |
+| `endpoints` | `UNIQUE (tenant_id, endpoint_id)` | Support tenant-scoped composite foreign keys |
+| `subscriptions` | `PRIMARY KEY (endpoint_id, event_type)` | Prevent duplicate subscriptions |
+| `events` | `UNIQUE (tenant_id, event_id)` | Support tenant-scoped composite foreign keys |
+| `deliveries` | `UNIQUE (event_id, endpoint_id)` | Prevent duplicate logical deliveries |
+| `delivery_attempts` | `UNIQUE (delivery_id, attempt_number)` | Prevent duplicate attempt numbers |
 
-The additional unique constraints on Endpoint and Event are required because the Delivery table references them through composite foreign keys.
-
-The Delivery table uses the following composite foreign keys:
+The additional unique constraints on `endpoints` and `events` are required because the `deliveries` table references them through composite foreign keys:
 
 ```sql
-FOREIGN KEY (acc_id, event_id)
-REFERENCES events (acc_id, event_id);
+FOREIGN KEY (tenant_id, event_id)
+REFERENCES events (tenant_id, event_id);
 
-FOREIGN KEY (acc_id, endpoint_id)
-REFERENCES endpoints (acc_id, endpoint_id);
+FOREIGN KEY (tenant_id, endpoint_id)
+REFERENCES endpoints (tenant_id, endpoint_id);
 ```
 
-These constraints ensure that a delivery cannot associate an event and endpoint from different accounts.
+These constraints ensure that a delivery cannot associate an event and endpoint from different tenants.
 
-Additional checks will be applied where appropriate:
+Additional check constraints enforced at the database level:
 
-- `attempt_count >= 0`
-- `max_attempts > 0`
-- `duration_ms >= 0`
+- `deliveries`: `attempt_count >= 0` and `status IN ('pending', 'processing', 'succeeded', 'failed', 'dead_lettered', 'cancelled')`.
+- `delivery_attempts`: `attempt_number > 0`, `status IN ('started', 'succeeded', 'failed')`, `response_status IS NULL OR response_status BETWEEN 100 AND 599`, and `duration_ms IS NULL OR duration_ms >= 0`.
+- `outbox`: `publish_attempts >= 0`, `status IN ('pending', 'processing', 'published')`, `chk_outbox_lease`, and `chk_outbox_published_at`.
 
-Required fields will use `NOT NULL`. Status fields will be restricted to their supported values.
+All primary/foreign keys, timestamps, and required domain fields use `NOT NULL` where appropriate, and all foreign keys use `ON DELETE RESTRICT` to protect delivery history.
 
 ## 5. Delivery States
 
@@ -296,18 +307,18 @@ When a failed attempt is eligible for retry, the attempt result, delivery counte
 
 ## 8. Indexing Strategy
 
-Initial indexes will support these query patterns:
+Planned indexes (not yet added in migrations `001`–`008`) will support these query patterns:
 
-- API key lookup by `key_hash`.
-- Account resource lookup by `acc_id`.
-- Endpoint subscription lookup by `endpoint_id`.
-- Event history pagination by account and creation time.
+- API key lookup by `key_hash` (covered by `UNIQUE (key_hash)`).
+- Tenant resource lookup by `tenant_id`.
+- Endpoint subscription lookup by `endpoint_id` and event-type fan-out lookup by `event_type`.
+- Event history pagination by tenant and creation time.
 - Delivery history by endpoint and creation time.
-- Delivery attempt history by delivery and attempt number.
+- Delivery attempt history by delivery and attempt number (covered by `UNIQUE (delivery_id, attempt_number)`).
 - Pending delivery scheduling by `next_attempt_at`.
-- Unpublished outbox retrieval by publication state and creation time.
+- Unpublished outbox retrieval by `status`, `available_at`, and `locked_until`.
 
-Indexes will be refined using actual query patterns and `EXPLAIN ANALYZE`. Partial indexes may be used for frequently queried states, such as pending deliveries and unpublished outbox records.
+Indexes will be refined using actual query patterns and `EXPLAIN ANALYZE`. Partial indexes may be used for frequently queried states, such as pending deliveries and pending/processing outbox records.
 
 ## 9. Data Retention and Deletion
 
@@ -324,10 +335,10 @@ Retention periods, archival, and eventual deletion policies will be decided sepa
 The following decisions remain open and will be resolved during implementation:
 
 - Event type registration and validation.
-- Exact retry policy JSONB representation.
-- Outbox claiming, leasing, and recovery.
+- Jitter configuration and validation rules for `retry_policy` JSONB.
+- Outbox publisher polling, backoff, and lease recovery strategy.
 - Behavior of already-pending deliveries when an endpoint is disabled.
 - Delivery cancellation semantics.
 - Retention and archival policies.
 - Dead-letter recovery workflow.
-- Recovery of attempts abandoned by crashed workers.
+- Recovery of deliveries and attempts abandoned by crashed workers.
